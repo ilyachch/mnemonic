@@ -155,19 +155,25 @@ mnemonic project init personal --description "My personal thoughts and logs"
 
 # Local project (pointer to current directory)
 mnemonic project init my-repo --local
+
+# Select the local project for the following commands
+export MNEMONIC_PROJECT=my-repo
 ```
+
+To use the central project instead, set `MNEMONIC_PROJECT=personal`. You can
+also select a project for one command with `--project personal`.
 
 ### Create and Edit Notes
 
 ```bash
 # Create
-mnemonic notes create --title "Deployment Guide" --tag "ops" --tag "reference"
+mnemonic notes create --title "Deployment Guide" --tag ops --tag reference
 
 # Append content
-mnemonic notes edit "deployment-guide" --append "\n- [todo] verify rollback procedure."
+mnemonic notes edit deployment-guide --append "- [todo] verify rollback procedure."
 
-# Replace entire body (requires content_hash from read_notes)
-mnemonic notes edit "deployment-guide" --replace-body "New body text" --if-match-hash "abc123..."
+# Replace the entire body with the contents of a file you prepared
+mnemonic notes edit deployment-guide --body-file body.txt
 
 # Merge frontmatter
 mnemonic notes edit "deployment-guide" --set type=decision
@@ -188,10 +194,14 @@ mnemonic notes edit "deployment-guide" --clear-aliases
 mnemonic notes edit "deployment-guide" --clear-tags --set-aliases current
 ```
 
+For a conditional edit, read `note.content_hash` with
+`mnemonic notes show deployment-guide --json` and pass that value to
+`--if-match`. The edit fails if the note changed since you read it.
+
 ### Display a Note
 
 ```bash
-mnemonic notes show "deployment-guide"
+mnemonic notes show deployment-guide
 mnemonic notes show "550e8400-e29b-41d4-a716-446655440000"
 mnemonic notes show "notes/deployment-guide.md"
 ```

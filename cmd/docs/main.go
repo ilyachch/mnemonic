@@ -22,23 +22,25 @@ func main() {
 		_ = boot.Close()
 	}()
 
-	root := cli.NewRootCommand(boot)
-	root.DisableAutoGenTag = true
-
 	var out bytes.Buffer
-	out.WriteString("# CLI Reference\n\n")
-
-	out.WriteString("## Command Directory\n\n")
-	writeCommandTreeIndex(&out, root, 0)
-	out.WriteString("\n---\n\n")
-
-	if err := writeCommandTree(&out, root, true); err != nil {
+	if err := writeReference(&out, cli.NewRootCommand(boot)); err != nil {
 		exit(err)
 	}
 
 	if _, err := os.Stdout.Write(out.Bytes()); err != nil {
 		exit(err)
 	}
+}
+
+func writeReference(out *bytes.Buffer, root *cobra.Command) error {
+	root.DisableAutoGenTag = true
+	out.WriteString("# CLI Reference\n\n")
+
+	out.WriteString("## Command Directory\n\n")
+	writeCommandTreeIndex(out, root, 0)
+	out.WriteString("\n---\n\n")
+
+	return writeCommandTree(out, root, true)
 }
 
 func writeCommandTreeIndex(out *bytes.Buffer, cmd *cobra.Command, depth int) {
