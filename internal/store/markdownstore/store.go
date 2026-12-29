@@ -225,6 +225,10 @@ func (s Store) Edit(input EditInput) (EditResult, error) {
 		return EditResult{}, fmt.Errorf("parse note: %w", err)
 	}
 
+	if err = requireNoteIdentityMatch(resolved.Note.MnemonicNoteID, edited, resolved.Path); err != nil {
+		return EditResult{}, err
+	}
+
 	if input.IfMatch != "" {
 		if HashBytes(currentBytes) != input.IfMatch {
 			return EditResult{}, apperr.Unsafe("content hash mismatch", nil)
@@ -278,10 +282,41 @@ func (s Store) Delete(input DeleteInput) (DeleteResult, error) {
 	if err != nil {
 		return DeleteResult{}, err
 	}
+	if err = verifyNoteIdentity(root, resolved); err != nil {
+		return DeleteResult{}, err
+	}
 	if input.Hard {
 		return s.hardDelete(root, resolved, input)
 	}
 	return s.trashDelete(root, resolved, input)
+}
+
+// requireNoteIdentityMatch confirms that the note parsed from disk still
+// carries the identity recorded in the index. An external move or rewrite can
+// leave an indexed path pointing at a different note; mutating it would damage
+// an unrelated file.
+func requireNoteIdentityMatch(indexedNoteID string, onDisk markdown.Note, relPath string) error {
+	if onDisk.MnemonicNoteID == indexedNoteID {
+		return nil
+	}
+	return apperr.Corrupted(fmt.Sprintf(
+		"note at %s no longer matches the index (indexed note %s, on disk %s); run `mnemonic project reindex`",
+		relPath, indexedNoteID, onDisk.MnemonicNoteID), nil)
+}
+
+// verifyNoteIdentity reads the note at resolved.Path and confirms its on-disk
+// identity still matches the index. Callers must hold the write lock.
+func verifyNoteIdentity(root string, resolved ResolvedNote) error {
+	absPath := filepath.Join(root, filepath.FromSlash(resolved.Path))
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return fmt.Errorf("read note %q: %w", resolved.Path, err)
+	}
+	note, err := markdown.ParseNote(data)
+	if err != nil {
+		return fmt.Errorf("parse note %q: %w", resolved.Path, err)
+	}
+	return requireNoteIdentityMatch(resolved.Note.MnemonicNoteID, note, resolved.Path)
 }
 
 func (s Store) hardDelete(root string, resolved ResolvedNote, input DeleteInput) (DeleteResult, error) {

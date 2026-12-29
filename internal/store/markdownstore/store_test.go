@@ -95,6 +95,88 @@ func TestStoreCreateEditAndDelete(t *testing.T) {
 	assert.True(t, os.IsNotExist(err))
 }
 
+// staleIdentityFixture sets up a store whose index still points at a note
+// that has been replaced on disk by a different note (a different UUID).
+// It returns the store, the note path, and the impostor content now on disk.
+func staleIdentityFixture(t *testing.T) (Store, string, []byte) {
+	t.Helper()
+	testutil.CleanEnvForTest(t)
+
+	const staleNoteID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	const impostorNoteID = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+
+	root := t.TempDir()
+	stateDir := t.TempDir()
+	indexPath := filepath.Join(stateDir, "index.sqlite")
+	store := Store{RootDir: root, StateDir: stateDir, IndexPath: indexPath}
+
+	db := openSeedIndex(t, indexPath)
+	seedIndexedNote(t, db, markdown.Note{
+		MnemonicNoteID: staleNoteID,
+		Title:          "Stale Note",
+		Slug:           "stale-note",
+	}, "note.md")
+	_ = db.Close()
+
+	impostor := []byte("---\n" +
+		"mnemonic_note_id: " + impostorNoteID + "\n" +
+		"slug: impostor-note\n" +
+		"title: Impostor Note\n" +
+		"---\n" +
+		"# Impostor Note\n")
+	require.NoError(t, os.WriteFile(filepath.Join(root, "note.md"), impostor, 0o644))
+
+	return store, filepath.Join(root, "note.md"), impostor
+}
+
+func TestStoreEditRejectsReplacedNoteIdentity(t *testing.T) {
+	store, notePath, impostor := staleIdentityFixture(t)
+
+	_, err := store.Edit(EditInput{
+		Selector: "stale-note",
+		Append:   []byte("should not apply"),
+		Now:      noteTime,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "reindex", "error must explain how to recover")
+
+	data, rerr := os.ReadFile(notePath)
+	require.NoError(t, rerr)
+	assert.Equal(t, string(impostor), string(data), "the replacement file must remain untouched")
+}
+
+func TestStoreTrashDeleteRejectsReplacedNoteIdentity(t *testing.T) {
+	store, notePath, impostor := staleIdentityFixture(t)
+
+	_, err := store.Delete(DeleteInput{
+		Selector: "stale-note",
+		Now:      noteTime,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "reindex")
+
+	data, rerr := os.ReadFile(notePath)
+	require.NoError(t, rerr)
+	assert.Equal(t, string(impostor), string(data), "the replacement file must remain untouched")
+}
+
+func TestStoreHardDeleteRejectsReplacedNoteIdentity(t *testing.T) {
+	store, notePath, impostor := staleIdentityFixture(t)
+
+	_, err := store.Delete(DeleteInput{
+		Selector: "stale-note",
+		Hard:     true,
+		Yes:      true,
+		Now:      noteTime,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "reindex")
+
+	data, rerr := os.ReadFile(notePath)
+	require.NoError(t, rerr)
+	assert.Equal(t, string(impostor), string(data), "the replacement file must remain untouched")
+}
+
 func TestStoreResolveSelectorPrecedenceFromIndex(t *testing.T) {
 	testutil.CleanEnvForTest(t)
 	indexPath := filepath.Join(t.TempDir(), "index.sqlite")
