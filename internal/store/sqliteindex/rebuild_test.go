@@ -87,6 +87,98 @@ func TestRebuildPopulatesTimestampsAndCreatedSinceSearchWorks(t *testing.T) {
 	assert.Equal(t, "Recent Note", hits[0].Title)
 }
 
+func testNoteDoc(id, slug, title, relPath string) NoteDoc {
+	return NoteDoc{
+		NoteID:      id,
+		Slug:        slug,
+		Title:       title,
+		RelPath:     relPath,
+		ContentHash: "sha256:testhash",
+		CreatedAt:   1000,
+		UpdatedAt:   2000,
+		SearchText:  title,
+	}
+}
+
+func TestInsertDocsPropagatesSQLErrorAndRollsBack(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "index.sqlite")
+	db, err := openDB(dbPath)
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	require.NoError(t, ApplySchema(db))
+
+	// Simulate an unexpected SQL failure in a dependent table.
+	_, err = db.Exec(`DROP TABLE note_tags`)
+	require.NoError(t, err)
+
+	doc := testNoteDoc("note-1", "note-one", "Note One", "note-one.md")
+	doc.Tags = []tagRow{{Source: "inline", Value: "work"}}
+	err = insertDocs(db, []NoteDoc{doc}, "kb-1")
+	require.Error(t, err, "insertDocs must propagate SQL errors from dependent tables")
+
+	var notes int
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM notes`).Scan(&notes))
+	assert.Zero(t, notes, "a failed population must roll back every insert")
+}
+
+func TestInsertDocsIgnoresExpectedDuplicates(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "index.sqlite")
+	db, err := openDB(dbPath)
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	require.NoError(t, ApplySchema(db))
+
+	doc := testNoteDoc("note-1", "note-one", "Note One", "note-one.md")
+	doc.Tags = []tagRow{{Source: "inline", Value: "work"}, {Source: "inline", Value: "work"}}
+	doc.Aliases = []string{"dup-alias", "dup-alias"}
+	doc.Observations = []observationRow{
+		{Category: "idea", Content: "same content"},
+		{Category: "idea", Content: "same content"},
+	}
+	doc.Links = []linkRow{
+		{RawTarget: "other", SourceKind: "wiki", Line: 3},
+		{RawTarget: "other", SourceKind: "wiki", Line: 3},
+	}
+
+	require.NoError(t, insertDocs(db, []NoteDoc{doc}, "kb-1"), "expected duplicates must not fail the population")
+
+	counts := map[string]int{}
+	for _, table := range []string{"notes", "notes_fts", "note_tags", "note_aliases", "observations", "links"} {
+		var n int
+		require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM "+table).Scan(&n))
+		counts[table] = n
+	}
+	assert.Equal(t, map[string]int{
+		"notes": 1, "notes_fts": 1, "note_tags": 1, "note_aliases": 1, "observations": 1, "links": 1,
+	}, counts)
+}
+
+func TestRebuildFailurePreservesExistingIndex(t *testing.T) {
+	root := t.TempDir()
+	stateDir := t.TempDir()
+	indexPath := filepath.Join(stateDir, "index.sqlite")
+	store := Store{RootDir: root, StateDir: stateDir, IndexPath: indexPath, KBID: "test-kb"}
+
+	require.NoError(t, os.WriteFile(filepath.Join(root, "first.md"), []byte("---\nmnemonic_note_id: 550e8400-e29b-41d4-a716-4466554400a1\n---\n# First\n"), 0o644))
+	result, err := store.Rebuild()
+	require.NoError(t, err)
+	require.Equal(t, 1, result.NotesIndexed)
+
+	// A second note carrying the same identity makes the next rebuild fail
+	// before the existing index is touched.
+	require.NoError(t, os.WriteFile(filepath.Join(root, "second.md"), []byte("---\nmnemonic_note_id: 550e8400-e29b-41d4-a716-4466554400a1\n---\n# Second\n"), 0o644))
+	_, err = store.Rebuild()
+	require.Error(t, err)
+
+	// The previous index must still be intact and queryable.
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(indexPath)+"?mode=ro")
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	var title string
+	require.NoError(t, db.QueryRow(`SELECT title FROM notes WHERE note_id = ?`, "550e8400-e29b-41d4-a716-4466554400a1").Scan(&title))
+	assert.Equal(t, "First", title)
+}
+
 func TestRebuildPopulatesTimestampsFromLegacyFrontmatter(t *testing.T) {
 	root := t.TempDir()
 	stateDir := t.TempDir()
