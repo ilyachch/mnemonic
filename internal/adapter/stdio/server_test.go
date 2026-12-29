@@ -371,6 +371,54 @@ func TestCallTool_DeleteNote_SoftDelete(t *testing.T) {
 	require.True(t, result.IsError)
 }
 
+func TestCallTool_DeleteNote_EnforcesIfMatch(t *testing.T) {
+	f := newStdioFixture(t, false)
+	_, err := f.rt.Services.Index.Rebuild(context.Background())
+	require.NoError(t, err)
+	cs := newMCPClient(t, f)
+
+	readResult, err := cs.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name: "read_notes",
+		Arguments: map[string]any{
+			"identifiers": []string{"demo"},
+			"fields":      []string{"content_hash"},
+		},
+	})
+	require.NoError(t, err)
+	require.False(t, readResult.IsError)
+	var readOut ReadNotesOutput
+	mustUnmarshalMCPContent(t, readResult, &readOut)
+	require.Len(t, readOut.Notes, 1)
+	require.NotNil(t, readOut.Notes[0].ContentHash)
+
+	staleResult, err := cs.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name: "delete_note",
+		Arguments: map[string]any{
+			"identifier":    "demo",
+			"if_match_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+		},
+	})
+	require.NoError(t, err)
+	require.True(t, staleResult.IsError, "a stale content hash must be rejected")
+
+	_, statErr := os.Stat(filepath.Join(f.rt.KB.RootDir, "demo.md"))
+	require.NoError(t, statErr, "the note must remain on disk after a stale rejection")
+
+	deleteResult, err := cs.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name: "delete_note",
+		Arguments: map[string]any{
+			"identifier":    "demo",
+			"if_match_hash": *readOut.Notes[0].ContentHash,
+		},
+	})
+	require.NoError(t, err)
+	require.False(t, deleteResult.IsError)
+	var delOut DeleteNoteOutput
+	mustUnmarshalMCPContent(t, deleteResult, &delOut)
+	assert.True(t, delOut.Deleted)
+	assert.Equal(t, "trash", delOut.Mode)
+}
+
 func TestCallTool_EditNote_Append(t *testing.T) {
 	f := newStdioFixture(t, false)
 	s := f.sdkServer()
@@ -599,6 +647,24 @@ func TestContractDiagnoseNotesStructuredFields(t *testing.T) {
 	var output DiagnoseNotesOutput
 	mustUnmarshalMCPContent(t, result, &output)
 	assert.NotNil(t, output.Issues)
+}
+
+func TestContractDiagnoseNotesMissingIndexReportsSkipped(t *testing.T) {
+	f := newStdioFixture(t, false)
+	// Intentionally no Rebuild: the index is absent, so link checks cannot run.
+	cs := newMCPClient(t, f)
+
+	result, err := cs.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name:      "diagnose_notes",
+		Arguments: map[string]any{"kinds": []string{"unresolved_link"}},
+	})
+	require.NoError(t, err)
+	require.False(t, result.IsError)
+
+	var output DiagnoseNotesOutput
+	mustUnmarshalMCPContent(t, result, &output)
+	require.NotEmpty(t, output.Skipped, "a missing index must be exposed as a skipped check")
+	assert.Contains(t, output.Skipped[0].Reason, "reindex")
 }
 
 func TestContractDiagnoseNotesCursorBeyondResult(t *testing.T) {

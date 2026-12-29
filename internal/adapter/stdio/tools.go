@@ -242,9 +242,10 @@ type DiagnoseNotesInput struct {
 }
 
 type DiagnoseNotesOutput struct {
-	Issues     []DiagnoseNotesIssue `json:"issues"`
-	TotalCount int                  `json:"total_count"`
-	NextCursor int                  `json:"next_cursor,omitempty"`
+	Issues     []DiagnoseNotesIssue    `json:"issues"`
+	TotalCount int                     `json:"total_count"`
+	NextCursor int                     `json:"next_cursor,omitempty"`
+	Skipped    []indexsvc.SkippedCheck `json:"skipped,omitempty"`
 }
 
 type DiagnoseNotesIssue struct {
@@ -578,20 +579,16 @@ func RegisterDeleteNote(server *sdkmcp.Server, deps Dependencies) {
 		if input.HardDelete && input.IfMatchHash == "" {
 			return nil, DeleteNoteOutput{}, apperr.Unsafe("hard delete requires if_match_hash from read_notes", nil)
 		}
-		if input.IfMatchHash != "" {
-			resolved, err := deps.Notes.Show(input.Identifier)
-			if err != nil {
-				return nil, DeleteNoteOutput{}, err
-			}
-			if resolved.ContentHash != input.IfMatchHash {
-				return nil, DeleteNoteOutput{}, apperr.Unsafe("content hash mismatch", nil)
-			}
-		}
 
+		// The content hash is verified under the write lock inside the store.
+		// Checking it here as well would reopen the race the in-lock check
+		// exists to close: the note could change between this call and the
+		// deletion.
 		deleted, err := deps.Notes.Delete(notesvc.DeleteInput{
 			Selector: input.Identifier,
 			Hard:     input.HardDelete,
 			Yes:      input.HardDelete,
+			IfMatch:  input.IfMatchHash,
 		})
 		if err != nil {
 			return nil, DeleteNoteOutput{}, err
@@ -690,6 +687,7 @@ func RegisterDiagnoseNotes(server *sdkmcp.Server, deps Dependencies) {
 			Issues:     issues,
 			TotalCount: result.TotalCount,
 			NextCursor: result.NextCursor,
+			Skipped:    result.Skipped,
 		}, nil
 	})
 }

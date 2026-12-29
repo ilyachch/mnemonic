@@ -69,7 +69,11 @@ type DeleteInput struct {
 	Hard     bool
 	TrashDir string
 	Yes      bool
-	Now      func() time.Time
+	// IfMatch, when set, is the content hash the caller confirmed. It is
+	// checked under the write lock inside the store so a note edited after
+	// the caller read it cannot be deleted on a stale confirmation.
+	IfMatch string
+	Now     func() time.Time
 }
 
 // DeleteResult describes the outcome of a note deletion and index status.
@@ -210,6 +214,7 @@ func (s Service) Delete(input DeleteInput) (DeleteResult, error) {
 		Hard:     input.Hard,
 		TrashDir: input.TrashDir,
 		Yes:      input.Yes,
+		IfMatch:  input.IfMatch,
 		Now:      input.Now,
 	})
 	if err != nil {

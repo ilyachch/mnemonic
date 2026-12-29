@@ -41,7 +41,7 @@ func AtomicWriteFile(path string, data []byte, perm os.FileMode) (err error) {
 	if err = os.Rename(tmpPath, path); err != nil {
 		return err
 	}
-	if err = syncDir(dir); err != nil {
+	if err = SyncDir(dir); err != nil {
 		return err
 	}
 
@@ -61,9 +61,9 @@ func writeAll(f *os.File, data []byte) error {
 	return nil
 }
 
-// syncDir fsyncs the directory at path so that directory entries (renames)
+// SyncDir fsyncs the directory at path so that directory entries (renames)
 // are persisted to disk.
-func syncDir(path string) error {
+func SyncDir(path string) error {
 	dir, err := os.Open(path)
 	if err != nil {
 		return err

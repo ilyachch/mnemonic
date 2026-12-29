@@ -95,6 +95,279 @@ func TestStoreCreateEditAndDelete(t *testing.T) {
 	assert.True(t, os.IsNotExist(err))
 }
 
+// staleIdentityFixture sets up a store whose index still points at a note
+// that has been replaced on disk by a different note (a different UUID).
+// It returns the store, the note path, and the impostor content now on disk.
+func staleIdentityFixture(t *testing.T) (Store, string, []byte) {
+	t.Helper()
+	testutil.CleanEnvForTest(t)
+
+	const staleNoteID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	const impostorNoteID = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+
+	root := t.TempDir()
+	stateDir := t.TempDir()
+	indexPath := filepath.Join(stateDir, "index.sqlite")
+	store := Store{RootDir: root, StateDir: stateDir, IndexPath: indexPath}
+
+	db := openSeedIndex(t, indexPath)
+	seedIndexedNote(t, db, markdown.Note{
+		MnemonicNoteID: staleNoteID,
+		Title:          "Stale Note",
+		Slug:           "stale-note",
+	}, "note.md")
+	_ = db.Close()
+
+	impostor := []byte("---\n" +
+		"mnemonic_note_id: " + impostorNoteID + "\n" +
+		"slug: impostor-note\n" +
+		"title: Impostor Note\n" +
+		"---\n" +
+		"# Impostor Note\n")
+	require.NoError(t, os.WriteFile(filepath.Join(root, "note.md"), impostor, 0o644))
+
+	return store, filepath.Join(root, "note.md"), impostor
+}
+
+func TestStoreEditRejectsReplacedNoteIdentity(t *testing.T) {
+	store, notePath, impostor := staleIdentityFixture(t)
+
+	_, err := store.Edit(EditInput{
+		Selector: "stale-note",
+		Append:   []byte("should not apply"),
+		Now:      noteTime,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "reindex", "error must explain how to recover")
+
+	data, rerr := os.ReadFile(notePath)
+	require.NoError(t, rerr)
+	assert.Equal(t, string(impostor), string(data), "the replacement file must remain untouched")
+}
+
+func TestStoreTrashDeleteRejectsReplacedNoteIdentity(t *testing.T) {
+	store, notePath, impostor := staleIdentityFixture(t)
+
+	_, err := store.Delete(DeleteInput{
+		Selector: "stale-note",
+		Now:      noteTime,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "reindex")
+
+	data, rerr := os.ReadFile(notePath)
+	require.NoError(t, rerr)
+	assert.Equal(t, string(impostor), string(data), "the replacement file must remain untouched")
+}
+
+func TestStoreHardDeleteRejectsReplacedNoteIdentity(t *testing.T) {
+	store, notePath, impostor := staleIdentityFixture(t)
+
+	_, err := store.Delete(DeleteInput{
+		Selector: "stale-note",
+		Hard:     true,
+		Yes:      true,
+		Now:      noteTime,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "reindex")
+
+	data, rerr := os.ReadFile(notePath)
+	require.NoError(t, rerr)
+	assert.Equal(t, string(impostor), string(data), "the replacement file must remain untouched")
+}
+
+func TestStoreDeleteIfMatchRejectsHashChangedAfterRead(t *testing.T) {
+	testutil.CleanEnvForTest(t)
+	root := t.TempDir()
+	stateDir := t.TempDir()
+	indexPath := filepath.Join(stateDir, "index.sqlite")
+	store := Store{RootDir: root, StateDir: stateDir, IndexPath: indexPath}
+
+	created, err := store.Create(CreateInput{
+		Title: "Guarded note",
+		Body:  []byte("## Summary\n"),
+		Now:   noteTime,
+		UUID:  func() string { return "550e8400-e29b-41d4-a716-446655440060" },
+	})
+	require.NoError(t, err)
+
+	db := openSeedIndex(t, indexPath)
+	seedIndexedNoteFromPath(t, db, filepath.Join(root, created.Path), created.Path)
+	_ = db.Close()
+
+	// The caller reads the hash, then an edit lands before the delete request
+	// reaches the store: the confirmed hash is now stale.
+	edited, err := store.Edit(EditInput{
+		Selector: created.Slug,
+		Append:   []byte("Changed after read"),
+		Now:      func() time.Time { return noteTime().Add(time.Minute) },
+	})
+	require.NoError(t, err)
+	require.NotEqual(t, created.ContentHash, edited.ContentHash)
+
+	notePath := filepath.Join(root, created.Path)
+
+	t.Run("stale hash blocks trash deletion", func(t *testing.T) {
+		_, err := store.Delete(DeleteInput{
+			Selector: created.Slug,
+			IfMatch:  created.ContentHash,
+			Now:      noteTime,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "hash mismatch")
+		_, statErr := os.Stat(notePath)
+		require.NoError(t, statErr, "the note must remain on disk")
+	})
+
+	t.Run("stale hash blocks hard deletion", func(t *testing.T) {
+		_, err := store.Delete(DeleteInput{
+			Selector: created.Slug,
+			IfMatch:  created.ContentHash,
+			Hard:     true,
+			Yes:      true,
+			Now:      noteTime,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "hash mismatch")
+		_, statErr := os.Stat(notePath)
+		require.NoError(t, statErr, "the note must remain on disk")
+	})
+
+	t.Run("matching hash deletes", func(t *testing.T) {
+		result, err := store.Delete(DeleteInput{
+			Selector: created.Slug,
+			IfMatch:  edited.ContentHash,
+			Now:      noteTime,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "trash", result.Mode)
+		_, statErr := os.Stat(notePath)
+		assert.True(t, os.IsNotExist(statErr))
+	})
+}
+
+func TestMoveNoteToTrashMovesNoteAndPreservesContent(t *testing.T) {
+	testutil.CleanEnvForTest(t)
+	dir := t.TempDir()
+	absPath := filepath.Join(dir, "note.md")
+	trashPath := filepath.Join(dir, ".trash", "note.deleted-20260602T120000Z.md")
+	require.NoError(t, os.MkdirAll(filepath.Dir(trashPath), 0o755))
+
+	content := []byte("# Important note\n")
+	require.NoError(t, os.WriteFile(absPath, content, 0o644))
+
+	require.NoError(t, moveNoteToTrash(absPath, trashPath))
+
+	_, err := os.Stat(absPath)
+	require.True(t, os.IsNotExist(err), "the original must be removed")
+	got, err := os.ReadFile(trashPath)
+	require.NoError(t, err)
+	assert.Equal(t, string(content), string(got), "the trashed note must keep its content")
+}
+
+func TestMoveNoteToTrashRefusesToOverwriteExistingEntry(t *testing.T) {
+	testutil.CleanEnvForTest(t)
+	dir := t.TempDir()
+	absPath := filepath.Join(dir, "note.md")
+	trashPath := filepath.Join(dir, "note.deleted-20260602T120000Z.md")
+
+	require.NoError(t, os.WriteFile(absPath, []byte("new note\n"), 0o644))
+	existing := []byte("pre-existing trash entry\n")
+	require.NoError(t, os.WriteFile(trashPath, existing, 0o644))
+
+	err := moveNoteToTrash(absPath, trashPath)
+	require.Error(t, err, "must not overwrite an existing trash entry")
+
+	got, readErr := os.ReadFile(trashPath)
+	require.NoError(t, readErr)
+	assert.Equal(t, string(existing), string(got), "the existing trash entry must be untouched")
+
+	_, statErr := os.Stat(absPath)
+	require.NoError(t, statErr, "the original note must remain after a failed move")
+}
+
+func TestDurableCopyFileCopiesContent(t *testing.T) {
+	testutil.CleanEnvForTest(t)
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.md")
+	dst := filepath.Join(dir, "dst.md")
+	content := []byte("payload\n")
+	require.NoError(t, os.WriteFile(src, content, 0o644))
+
+	require.NoError(t, durableCopyFile(src, dst))
+
+	got, err := os.ReadFile(dst)
+	require.NoError(t, err)
+	assert.Equal(t, string(content), string(got))
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Len(t, entries, 2, "no temp files may be left behind")
+}
+
+func TestDurableCopyFileLeavesSourceIntactWhenDestinationExists(t *testing.T) {
+	testutil.CleanEnvForTest(t)
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.md")
+	dst := filepath.Join(dir, "dst.md")
+	require.NoError(t, os.WriteFile(src, []byte("source\n"), 0o644))
+	existing := []byte("existing destination\n")
+	require.NoError(t, os.WriteFile(dst, existing, 0o644))
+
+	err := durableCopyFile(src, dst)
+	require.Error(t, err)
+
+	got, readErr := os.ReadFile(dst)
+	require.NoError(t, readErr)
+	assert.Equal(t, string(existing), string(got), "the destination must not be overwritten")
+
+	srcGot, srcErr := os.ReadFile(src)
+	require.NoError(t, srcErr)
+	assert.Equal(t, "source\n", string(srcGot), "the source must remain untouched")
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Len(t, entries, 2, "no temp files may be left behind")
+}
+
+func TestStoreTrashDeletePreservesContentForRecovery(t *testing.T) {
+	testutil.CleanEnvForTest(t)
+	root := t.TempDir()
+	stateDir := t.TempDir()
+	indexPath := filepath.Join(stateDir, "index.sqlite")
+	store := Store{RootDir: root, StateDir: stateDir, IndexPath: indexPath}
+
+	created, err := store.Create(CreateInput{
+		Title: "Recoverable note",
+		Body:  []byte("## Summary\n"),
+		Now:   noteTime,
+		UUID:  func() string { return "550e8400-e29b-41d4-a716-446655440062" },
+	})
+	require.NoError(t, err)
+
+	db := openSeedIndex(t, indexPath)
+	seedIndexedNoteFromPath(t, db, filepath.Join(root, created.Path), created.Path)
+	_ = db.Close()
+
+	original, err := os.ReadFile(filepath.Join(root, created.Path))
+	require.NoError(t, err)
+
+	result, err := store.Delete(DeleteInput{
+		Selector: created.Slug,
+		Now:      noteTime,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "trash", result.Mode)
+
+	_, statErr := os.Stat(filepath.Join(root, created.Path))
+	require.True(t, os.IsNotExist(statErr), "the original must be removed")
+
+	trashed, err := os.ReadFile(result.TrashPath)
+	require.NoError(t, err)
+	assert.Equal(t, string(original), string(trashed), "the note must be recoverable from trash")
+}
+
 func TestStoreResolveSelectorPrecedenceFromIndex(t *testing.T) {
 	testutil.CleanEnvForTest(t)
 	indexPath := filepath.Join(t.TempDir(), "index.sqlite")
