@@ -42,6 +42,17 @@ type DiagnoseOutput struct {
 	Issues     []DiagnosticIssue `json:"issues"`
 	TotalCount int               `json:"total_count"`
 	NextCursor int               `json:"next_cursor,omitempty"`
+	// Skipped lists diagnostic checks that could not be completed. A non-empty
+	// list means the result is incomplete: notes that look clean may simply
+	// not have been checked.
+	Skipped []SkippedCheck `json:"skipped,omitempty"`
+}
+
+// SkippedCheck records a diagnostic check that could not be run, so a
+// clean-looking result is never mistaken for a completed check.
+type SkippedCheck struct {
+	Kinds  []DiagnosticKind `json:"kinds"`
+	Reason string           `json:"reason"`
 }
 
 // DiagnosticIssue describes one detected problem on a note.
@@ -82,7 +93,7 @@ func (s Service) Diagnose(ctx context.Context, input DiagnoseInput) (DiagnoseOut
 	}
 
 	kindFilter := buildKindFilter(input.Kinds)
-	issues, err := s.collectIssues(kindFilter)
+	issues, skipped, err := s.collectIssues(kindFilter)
 	if err != nil {
 		return DiagnoseOutput{}, err
 	}
@@ -90,7 +101,7 @@ func (s Service) Diagnose(ctx context.Context, input DiagnoseInput) (DiagnoseOut
 	totalCount := len(issues)
 	cursor := input.Cursor
 	if cursor >= len(issues) {
-		return DiagnoseOutput{TotalCount: totalCount}, nil
+		return DiagnoseOutput{TotalCount: totalCount, Skipped: skipped}, nil
 	}
 	limit := input.Limit
 	if limit == 0 {
@@ -110,6 +121,7 @@ func (s Service) Diagnose(ctx context.Context, input DiagnoseInput) (DiagnoseOut
 	out := DiagnoseOutput{
 		Issues:     paged,
 		TotalCount: totalCount,
+		Skipped:    skipped,
 	}
 	if end < len(issues) {
 		out.NextCursor = end
@@ -166,23 +178,27 @@ func (f kindFilter) include(kind DiagnosticKind) bool {
 	return f[kind]
 }
 
-func (s Service) collectIssues(filter kindFilter) ([]DiagnosticIssue, error) {
+func (s Service) collectIssues(filter kindFilter) ([]DiagnosticIssue, []SkippedCheck, error) {
 	paths, err := (markdownstore.Store{RootDir: s.KB.RootDir}).Walk()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	issues, slugCounts, aliasCounts := s.scanNoteFiles(paths, filter)
 	issues = append(issues, s.collectDuplicateSlugIssues(slugCounts, filter)...)
 	issues = append(issues, s.collectDuplicateAliasIssues(aliasCounts, filter)...)
 
-	linkIssues, err := s.collectLinkIssues(filter)
+	linkIssues, linkSkipped, err := s.collectLinkIssues(filter)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	issues = append(issues, linkIssues...)
 
-	return issues, nil
+	var skipped []SkippedCheck
+	if linkSkipped != nil {
+		skipped = append(skipped, *linkSkipped)
+	}
+	return issues, skipped, nil
 }
 
 func (s Service) scanNoteFiles(
@@ -338,25 +354,38 @@ func (s Service) collectDuplicateAliasIssues(
 	return issues
 }
 
-func (s Service) collectLinkIssues(filter kindFilter) ([]DiagnosticIssue, error) {
+func (s Service) collectLinkIssues(filter kindFilter) ([]DiagnosticIssue, *SkippedCheck, error) {
 	if !filter.include(KindUnresolvedLink) && !filter.include(KindAmbiguousLink) {
-		return nil, nil
+		return nil, nil, nil
+	}
+	skippedKinds := make([]DiagnosticKind, 0, 2)
+	if filter.include(KindUnresolvedLink) {
+		skippedKinds = append(skippedKinds, KindUnresolvedLink)
+	}
+	if filter.include(KindAmbiguousLink) {
+		skippedKinds = append(skippedKinds, KindAmbiguousLink)
+	}
+	skip := func(reason string) *SkippedCheck {
+		return &SkippedCheck{Kinds: skippedKinds, Reason: reason}
 	}
 
 	exists, err := s.Index.Exists()
-	if err != nil || !exists {
-		return nil, nil
+	if err != nil {
+		return nil, skip("index unavailable; run `mnemonic project reindex`"), nil
+	}
+	if !exists {
+		return nil, skip("index missing; run `mnemonic project reindex`"), nil
 	}
 
 	db, err := s.Index.OpenReadonly()
 	if err != nil {
-		return nil, nil
+		return nil, skip("index unreadable; run `mnemonic project reindex`"), nil
 	}
 	defer func() { _ = db.Close() }()
 
 	linkIssues, err := s.Index.ListLinkIssues(db)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var issues []DiagnosticIssue
@@ -384,7 +413,7 @@ func (s Service) collectLinkIssues(filter kindFilter) ([]DiagnosticIssue, error)
 			})
 		}
 	}
-	return issues, nil
+	return issues, nil, nil
 }
 
 func (s Service) populateSuggestions(issues []DiagnosticIssue) []DiagnosticIssue {

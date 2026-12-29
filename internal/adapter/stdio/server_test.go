@@ -649,6 +649,24 @@ func TestContractDiagnoseNotesStructuredFields(t *testing.T) {
 	assert.NotNil(t, output.Issues)
 }
 
+func TestContractDiagnoseNotesMissingIndexReportsSkipped(t *testing.T) {
+	f := newStdioFixture(t, false)
+	// Intentionally no Rebuild: the index is absent, so link checks cannot run.
+	cs := newMCPClient(t, f)
+
+	result, err := cs.CallTool(context.Background(), &sdkmcp.CallToolParams{
+		Name:      "diagnose_notes",
+		Arguments: map[string]any{"kinds": []string{"unresolved_link"}},
+	})
+	require.NoError(t, err)
+	require.False(t, result.IsError)
+
+	var output DiagnoseNotesOutput
+	mustUnmarshalMCPContent(t, result, &output)
+	require.NotEmpty(t, output.Skipped, "a missing index must be exposed as a skipped check")
+	assert.Contains(t, output.Skipped[0].Reason, "reindex")
+}
+
 func TestContractDiagnoseNotesCursorBeyondResult(t *testing.T) {
 	f := newStdioFixture(t, false)
 	_, _ = f.rt.Services.Index.Rebuild(context.Background())

@@ -117,6 +117,34 @@ func TestProjectDoctorMissingIndexReturnsNeedsReindex(t *testing.T) {
 	require.Contains(t, result.Stdout, `"status": "needs_reindex"`)
 }
 
+func TestProjectDoctorKindFilterWarnsSkippedLinkCheck(t *testing.T) {
+	projectRoot := testutil.CleanEnvForTest(t)
+
+	restoreClock := clockpkg.SetClock(testutil.NewClock(
+		time.Date(2026, time.June, 2, 12, 34, 56, 0, time.UTC),
+		"550e8400-e29b-41d4-a716-446655440000",
+	))
+	defer restoreClock()
+
+	setLocalProjectMemoriesHome(t, projectRoot)
+	require.NoError(t, writeLocalProjectFixture(t, projectRoot, "personal"))
+
+	restoreWD := chdirForNotesTest(t, projectRoot)
+	defer restoreWD()
+
+	// No reindex: the index is absent, so the link check cannot run and must
+	// be reported as skipped rather than silently looking clean.
+	jsonResult := executeCommand("project", "doctor", "personal", "--kind", "unresolved_link", "--json")
+	require.NoError(t, jsonResult.Err, "project doctor returned error\nstderr: %s", jsonResult.Stderr)
+	require.Contains(t, jsonResult.Stdout, `"skipped"`)
+	require.Contains(t, jsonResult.Stdout, "reindex")
+
+	humanResult := executeCommand("project", "doctor", "personal", "--kind", "unresolved_link")
+	require.NoError(t, humanResult.Err, "project doctor returned error\nstderr: %s", humanResult.Stderr)
+	require.Contains(t, humanResult.Stdout, "skipped")
+	require.Contains(t, humanResult.Stdout, "reindex")
+}
+
 func TestProjectDoctorRequiresSelector(t *testing.T) {
 	testutil.CleanEnvForTest(t)
 	t.Setenv("MNEMONIC_MEMORIES_HOME", t.TempDir())

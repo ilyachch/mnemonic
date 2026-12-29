@@ -108,21 +108,27 @@ func runDoctorKinds(cmd *cobra.Command, svc *indexsvc.Service, kindsFlag []strin
 }
 
 func formatDiagnoseTable(result indexsvc.DiagnoseOutput) string {
-	if len(result.Issues) == 0 {
-		return "No issues found.\n"
-	}
-
 	var b strings.Builder
-	fmt.Fprintf(&b, "Found %d issue(s)", result.TotalCount)
-	if result.NextCursor != 0 {
-		fmt.Fprintf(&b, " (showing first %d)", len(result.Issues))
-	}
-	b.WriteString(":\n\n")
+	if len(result.Issues) == 0 {
+		b.WriteString("No issues found.\n")
+	} else {
+		fmt.Fprintf(&b, "Found %d issue(s)", result.TotalCount)
+		if result.NextCursor != 0 {
+			fmt.Fprintf(&b, " (showing first %d)", len(result.Issues))
+		}
+		b.WriteString(":\n\n")
 
-	for _, issue := range result.Issues {
-		writeIssueRow(&b, issue)
+		for _, issue := range result.Issues {
+			writeIssueRow(&b, issue)
+		}
 	}
-
+	for _, skipped := range result.Skipped {
+		kinds := make([]string, 0, len(skipped.Kinds))
+		for _, k := range skipped.Kinds {
+			kinds = append(kinds, string(k))
+		}
+		fmt.Fprintf(&b, "warning: %s check(s) skipped: %s\n", strings.Join(kinds, ", "), skipped.Reason)
+	}
 	return b.String()
 }
 
