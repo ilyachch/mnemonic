@@ -2,8 +2,10 @@ package sqliteindex
 
 import (
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -153,7 +155,7 @@ func TestInsertDocsIgnoresExpectedDuplicates(t *testing.T) {
 	}, counts)
 }
 
-func TestRebuildFailurePreservesExistingIndex(t *testing.T) {
+func TestRebuildPublicationFailurePreservesExistingIndex(t *testing.T) {
 	root := t.TempDir()
 	stateDir := t.TempDir()
 	indexPath := filepath.Join(stateDir, "index.sqlite")
@@ -177,6 +179,123 @@ func TestRebuildFailurePreservesExistingIndex(t *testing.T) {
 	var title string
 	require.NoError(t, db.QueryRow(`SELECT title FROM notes WHERE note_id = ?`, "550e8400-e29b-41d4-a716-4466554400a1").Scan(&title))
 	assert.Equal(t, "First", title)
+}
+
+func TestRebuildPublicationFailureKeepsOldIndexUsable(t *testing.T) {
+	root := t.TempDir()
+	stateDir := t.TempDir()
+	indexPath := filepath.Join(stateDir, "index.sqlite")
+	store := Store{RootDir: root, StateDir: stateDir, IndexPath: indexPath, KBID: "test-kb"}
+
+	require.NoError(t, os.WriteFile(filepath.Join(root, "first.md"), []byte("---\nmnemonic_note_id: 550e8400-e29b-41d4-a716-4466554400b1\n---\n# First\n"), 0o644))
+	_, err := store.Rebuild()
+	require.NoError(t, err)
+
+	// Block the WAL sidecar path with a non-empty directory so removing it
+	// during publication fails with ENOTEMPTY.
+	walPath := indexPath + "-wal"
+	require.NoError(t, os.MkdirAll(walPath, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(walPath, "blocker"), []byte("x"), 0o644))
+
+	require.NoError(t, os.WriteFile(filepath.Join(root, "second.md"), []byte("---\nmnemonic_note_id: 550e8400-e29b-41d4-a716-4466554400b2\n---\n# Second\n"), 0o644))
+	_, err = store.Rebuild()
+	require.Error(t, err, "publication must fail when sidecar cleanup fails")
+
+	// No stale temporary database may be left behind.
+	_, err = os.Stat(filepath.Join(stateDir, "index.new.sqlite"))
+	assert.True(t, os.IsNotExist(err), "failed rebuild must clean up its temp database")
+
+	// The previously published index must still be intact and queryable.
+	require.NoError(t, os.RemoveAll(walPath))
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(indexPath)+"?mode=ro")
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	var title string
+	require.NoError(t, db.QueryRow(`SELECT title FROM notes WHERE note_id = ?`, "550e8400-e29b-41d4-a716-4466554400b1").Scan(&title))
+	assert.Equal(t, "First", title)
+}
+
+func TestPublishedIndexIsStandaloneWithoutWALSidecars(t *testing.T) {
+	root := t.TempDir()
+	stateDir := t.TempDir()
+	indexPath := filepath.Join(stateDir, "index.sqlite")
+	store := Store{RootDir: root, StateDir: stateDir, IndexPath: indexPath, KBID: "test-kb"}
+	require.NoError(t, os.WriteFile(filepath.Join(root, "a.md"), []byte("---\nmnemonic_note_id: 550e8400-e29b-41d4-a716-446655440001\n---\n# A\n"), 0o644))
+	_, err := store.Rebuild()
+	require.NoError(t, err)
+
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		_, err := os.Stat(indexPath + suffix)
+		assert.True(t, os.IsNotExist(err), "published index must not keep %s sidecar", suffix)
+	}
+}
+
+func TestRebuildPublicationKeepsConcurrentReadersServed(t *testing.T) {
+	root := t.TempDir()
+	stateDir := t.TempDir()
+	indexPath := filepath.Join(stateDir, "index.sqlite")
+	store := Store{RootDir: root, StateDir: stateDir, IndexPath: indexPath, KBID: "test-kb"}
+
+	notePath := filepath.Join(root, "note.md")
+	require.NoError(t, os.WriteFile(notePath, []byte("---\nmnemonic_note_id: 550e8400-e29b-41d4-a716-4466554400c1\n---\n# Version One\n"), 0o644))
+	_, err := store.Rebuild()
+	require.NoError(t, err)
+
+	const readers = 4
+	const rounds = 10
+	var wg sync.WaitGroup
+	failures := make(chan string, readers+rounds)
+	stop := make(chan struct{})
+
+	for i := 0; i < readers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				db, err := store.OpenReadonly()
+				if err != nil {
+					failures <- "open: " + err.Error()
+					return
+				}
+				var count int
+				err = db.QueryRow(`SELECT COUNT(*) FROM notes`).Scan(&count)
+				closeErr := db.Close()
+				if err != nil {
+					failures <- "query: " + err.Error()
+					return
+				}
+				if closeErr != nil {
+					failures <- "close: " + closeErr.Error()
+					return
+				}
+				if count < 1 {
+					failures <- fmt.Sprintf("index reported %d notes", count)
+					return
+				}
+			}
+		}()
+	}
+
+	for i := 0; i < rounds; i++ {
+		body := fmt.Sprintf("---\nmnemonic_note_id: 550e8400-e29b-41d4-a716-4466554400c1\n---\n# Version %d\n", i+2)
+		require.NoError(t, os.WriteFile(notePath, []byte(body), 0o644))
+		_, err := store.Rebuild()
+		require.NoError(t, err)
+	}
+	close(stop)
+	wg.Wait()
+	close(failures)
+
+	var msgs []string
+	for m := range failures {
+		msgs = append(msgs, m)
+	}
+	assert.Empty(t, msgs, "concurrent readers must never observe a missing or mixed index")
 }
 
 func TestRebuildPopulatesTimestampsFromLegacyFrontmatter(t *testing.T) {

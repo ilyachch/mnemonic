@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/ilyachch/mnemonic/internal/apperr"
+	mnemonicfs "github.com/ilyachch/mnemonic/internal/platform/fs"
 	"github.com/ilyachch/mnemonic/internal/store/markdownstore"
 )
 
@@ -70,15 +71,23 @@ func (s Store) Rebuild() (RebuildResult, error) {
 		_ = os.Remove(tempPath)
 		return RebuildResult{}, err
 	}
+	// The published index is only ever read by searches and is replaced
+	// wholesale by each rebuild, so it gains nothing from WAL. Finalize it as a
+	// standalone database: switching to DELETE journal mode checkpoints the
+	// write-ahead log and drops the -wal/-shm sidecars, so readers never need
+	// shared-memory files and publication cannot race with a reader's WAL state.
+	if _, err := db.Exec(`PRAGMA journal_mode=DELETE`); err != nil {
+		_ = db.Close()
+		_ = os.Remove(tempPath)
+		return RebuildResult{}, apperr.Internal("finalize index database", err)
+	}
 	_ = db.Close()
 
 	if err := os.MkdirAll(filepath.Dir(s.IndexPath), 0o755); err != nil {
 		return RebuildResult{}, err
 	}
-	if err := removeIndexFiles(s.IndexPath); err != nil {
-		return RebuildResult{}, err
-	}
-	if err := os.Rename(tempPath, s.IndexPath); err != nil {
+	if err := publishIndex(tempPath, s.IndexPath); err != nil {
+		_ = os.Remove(tempPath)
 		return RebuildResult{}, err
 	}
 	return RebuildResult{
@@ -91,6 +100,23 @@ func (s Store) Rebuild() (RebuildResult, error) {
 
 func tempIndexPath(path string) string {
 	return strings.TrimSuffix(path, ".sqlite") + ".new.sqlite"
+}
+
+// publishIndex atomically replaces the published index with the rebuilt
+// database at tempPath. The live database file is never removed before its
+// replacement is in place: stale WAL sidecars are dropped first, then the
+// rebuilt database is renamed over the old one in a single atomic rename, so
+// readers always observe a complete old or new index.
+func publishIndex(tempPath, indexPath string) error {
+	for _, sidecar := range []string{indexPath + "-wal", indexPath + "-shm"} {
+		if err := os.Remove(sidecar); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	if err := os.Rename(tempPath, indexPath); err != nil {
+		return err
+	}
+	return mnemonicfs.SyncDir(filepath.Dir(indexPath))
 }
 
 func insertDocs(db *sql.DB, docs []NoteDoc, kbid string) error {
