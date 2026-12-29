@@ -359,17 +359,72 @@ func (s Store) trashDelete(root string, resolved ResolvedNote, input DeleteInput
 		return DeleteResult{Mode: "trash", Path: resolved.Path, TrashPath: trashPath}, nil
 	}
 	absPath := filepath.Join(root, filepath.FromSlash(resolved.Path))
-	data, err := os.ReadFile(absPath)
-	if err != nil {
-		return DeleteResult{}, fmt.Errorf("read note: %w", err)
-	}
-	if err = mnemonicfs.WriteFile(trashPath, data, 0o644); err != nil {
-		return DeleteResult{}, fmt.Errorf("move note to trash: %w", err)
-	}
-	if err = os.Remove(absPath); err != nil {
-		return DeleteResult{}, fmt.Errorf("remove source note: %w", err)
+	if err := moveNoteToTrash(absPath, trashPath); err != nil {
+		return DeleteResult{}, err
 	}
 	return DeleteResult{Mode: "trash", Path: resolved.Path, TrashPath: trashPath}, nil
+}
+
+// moveNoteToTrash moves the note file at absPath into the trash at trashPath
+// without overwriting an existing entry and without risking loss of the only
+// complete copy. It prefers an atomic hard-link move: the trash directory
+// lives under the project root, so linking copies no data (the existing inode
+// is already durable) and fails with EEXIST instead of clobbering an entry.
+// When a link is not possible, for example across devices, it falls back to a
+// durable copy. The trash entry is persisted to disk before the original is
+// removed, so a crash can never leave the note without a complete copy.
+func moveNoteToTrash(absPath, trashPath string) error {
+	err := os.Link(absPath, trashPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return apperr.Unsafe("trash destination already exists; refusing to overwrite", nil)
+		}
+		if err := durableCopyFile(absPath, trashPath); err != nil {
+			return fmt.Errorf("copy note to trash: %w", err)
+		}
+	}
+	if err := mnemonicfs.SyncDir(filepath.Dir(trashPath)); err != nil {
+		return fmt.Errorf("sync trash directory: %w", err)
+	}
+	if err := os.Remove(absPath); err != nil {
+		return fmt.Errorf("remove source note: %w", err)
+	}
+	return mnemonicfs.SyncDir(filepath.Dir(absPath))
+}
+
+// durableCopyFile copies src to dst durably: the data is written to a temp
+// file and fsynced, then placed at dst with a no-clobber link. src is only
+// read, so any failure leaves it untouched, and a failed copy never leaves a
+// partial file at dst.
+func durableCopyFile(src, dst string) error {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dst), filepath.Base(dst)+".tmp.*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Link(tmpPath, dst); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return os.Remove(tmpPath)
 }
 
 // List returns all note summaries under the store root, excluding .trash notes.
