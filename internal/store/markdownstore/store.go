@@ -82,7 +82,11 @@ type DeleteInput struct {
 	Hard     bool
 	TrashDir string
 	Yes      bool
-	Now      func() time.Time
+	// IfMatch, when set, is the content hash the caller confirmed. The
+	// deletion is rejected under the write lock if the note on disk no
+	// longer matches it, preventing a delete of a note edited after read.
+	IfMatch string
+	Now     func() time.Time
 }
 
 // DeleteResult describes the outcome of a note deletion.
@@ -282,7 +286,7 @@ func (s Store) Delete(input DeleteInput) (DeleteResult, error) {
 	if err != nil {
 		return DeleteResult{}, err
 	}
-	if err = verifyNoteIdentity(root, resolved); err != nil {
+	if err = verifyNoteDeletionPreconditions(root, resolved, input.IfMatch); err != nil {
 		return DeleteResult{}, err
 	}
 	if input.Hard {
@@ -304,9 +308,11 @@ func requireNoteIdentityMatch(indexedNoteID string, onDisk markdown.Note, relPat
 		relPath, indexedNoteID, onDisk.MnemonicNoteID), nil)
 }
 
-// verifyNoteIdentity reads the note at resolved.Path and confirms its on-disk
-// identity still matches the index. Callers must hold the write lock.
-func verifyNoteIdentity(root string, resolved ResolvedNote) error {
+// verifyNoteDeletionPreconditions reads the note at resolved.Path once and
+// confirms, under the caller's write lock, that it still carries the identity
+// recorded in the index and (when expectedHash is set) the content hash the
+// caller confirmed. Callers must hold the write lock.
+func verifyNoteDeletionPreconditions(root string, resolved ResolvedNote, expectedHash string) error {
 	absPath := filepath.Join(root, filepath.FromSlash(resolved.Path))
 	data, err := os.ReadFile(absPath)
 	if err != nil {
@@ -316,7 +322,13 @@ func verifyNoteIdentity(root string, resolved ResolvedNote) error {
 	if err != nil {
 		return fmt.Errorf("parse note %q: %w", resolved.Path, err)
 	}
-	return requireNoteIdentityMatch(resolved.Note.MnemonicNoteID, note, resolved.Path)
+	if err := requireNoteIdentityMatch(resolved.Note.MnemonicNoteID, note, resolved.Path); err != nil {
+		return err
+	}
+	if expectedHash != "" && HashBytes(data) != expectedHash {
+		return apperr.Unsafe("content hash mismatch", nil)
+	}
+	return nil
 }
 
 func (s Store) hardDelete(root string, resolved ResolvedNote, input DeleteInput) (DeleteResult, error) {

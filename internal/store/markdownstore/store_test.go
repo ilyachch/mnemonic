@@ -177,6 +177,76 @@ func TestStoreHardDeleteRejectsReplacedNoteIdentity(t *testing.T) {
 	assert.Equal(t, string(impostor), string(data), "the replacement file must remain untouched")
 }
 
+func TestStoreDeleteIfMatchRejectsHashChangedAfterRead(t *testing.T) {
+	testutil.CleanEnvForTest(t)
+	root := t.TempDir()
+	stateDir := t.TempDir()
+	indexPath := filepath.Join(stateDir, "index.sqlite")
+	store := Store{RootDir: root, StateDir: stateDir, IndexPath: indexPath}
+
+	created, err := store.Create(CreateInput{
+		Title: "Guarded note",
+		Body:  []byte("## Summary\n"),
+		Now:   noteTime,
+		UUID:  func() string { return "550e8400-e29b-41d4-a716-446655440060" },
+	})
+	require.NoError(t, err)
+
+	db := openSeedIndex(t, indexPath)
+	seedIndexedNoteFromPath(t, db, filepath.Join(root, created.Path), created.Path)
+	_ = db.Close()
+
+	// The caller reads the hash, then an edit lands before the delete request
+	// reaches the store: the confirmed hash is now stale.
+	edited, err := store.Edit(EditInput{
+		Selector: created.Slug,
+		Append:   []byte("Changed after read"),
+		Now:      func() time.Time { return noteTime().Add(time.Minute) },
+	})
+	require.NoError(t, err)
+	require.NotEqual(t, created.ContentHash, edited.ContentHash)
+
+	notePath := filepath.Join(root, created.Path)
+
+	t.Run("stale hash blocks trash deletion", func(t *testing.T) {
+		_, err := store.Delete(DeleteInput{
+			Selector: created.Slug,
+			IfMatch:  created.ContentHash,
+			Now:      noteTime,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "hash mismatch")
+		_, statErr := os.Stat(notePath)
+		require.NoError(t, statErr, "the note must remain on disk")
+	})
+
+	t.Run("stale hash blocks hard deletion", func(t *testing.T) {
+		_, err := store.Delete(DeleteInput{
+			Selector: created.Slug,
+			IfMatch:  created.ContentHash,
+			Hard:     true,
+			Yes:      true,
+			Now:      noteTime,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "hash mismatch")
+		_, statErr := os.Stat(notePath)
+		require.NoError(t, statErr, "the note must remain on disk")
+	})
+
+	t.Run("matching hash deletes", func(t *testing.T) {
+		result, err := store.Delete(DeleteInput{
+			Selector: created.Slug,
+			IfMatch:  edited.ContentHash,
+			Now:      noteTime,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "trash", result.Mode)
+		_, statErr := os.Stat(notePath)
+		assert.True(t, os.IsNotExist(statErr))
+	})
+}
+
 func TestStoreResolveSelectorPrecedenceFromIndex(t *testing.T) {
 	testutil.CleanEnvForTest(t)
 	indexPath := filepath.Join(t.TempDir(), "index.sqlite")

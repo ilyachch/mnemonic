@@ -71,6 +71,66 @@ func TestNotesDeleteCommandDryRunShowsTrashPath(t *testing.T) {
 	require.True(t, os.IsNotExist(err))
 }
 
+func TestNotesDeleteCommandEnforcesIfMatch(t *testing.T) {
+	projectRoot := testutil.CleanEnvForTest(t)
+
+	restoreClock := clockpkg.SetClock(testutil.NewClock(
+		time.Date(2026, time.June, 2, 12, 34, 56, 0, time.UTC),
+		"550e8400-e29b-41d4-a716-446655440000",
+	))
+	defer restoreClock()
+
+	require.NoError(t, writeLocalProjectFixture(t, projectRoot, "personal"))
+	restoreWD := chdirForNotesTest(t, projectRoot)
+	defer restoreWD()
+
+	initial := markdown.Note{
+		MnemonicNoteID: "550e8400-e29b-41d4-a716-446655440000",
+		Title:          "Auth migration",
+		Slug:           "auth-migration",
+		Body:           []byte("## Summary\n"),
+	}
+	rendered, err := markdown.RenderNote(initial)
+	require.NoError(t, err)
+	notePath := filepath.Join(projectRoot, ".mnemonic-memories", "personal", "auth-migration.md")
+	require.NoError(t, os.MkdirAll(filepath.Dir(notePath), 0o755))
+	require.NoError(t, os.WriteFile(notePath, rendered, 0o644))
+	seedLocalProjectIndex(t, projectRoot, "550e8400-e29b-41d4-a716-446655440000",
+		seededIndexNote{
+			NoteID:      initial.MnemonicNoteID,
+			Slug:        initial.Slug,
+			Title:       initial.Title,
+			RelPath:     "auth-migration.md",
+			ContentHash: "seeded-auth-migration",
+			CreatedAt:   time.Date(2026, time.June, 2, 12, 34, 56, 0, time.UTC),
+			UpdatedAt:   time.Date(2026, time.June, 2, 12, 34, 56, 0, time.UTC),
+		},
+	)
+
+	showResult := executeCommand("notes", "show", "auth-migration", "--project", "personal", "--json")
+	require.NoError(t, showResult.Err, "stderr: %s", showResult.Stderr)
+	var showGot struct {
+		Note struct {
+			ContentHash string `json:"content_hash"`
+		} `json:"note"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(showResult.Stdout), &showGot), "stdout: %s", showResult.Stdout)
+	require.NotEmpty(t, showGot.Note.ContentHash)
+
+	stale := executeCommand("notes", "delete", "auth-migration", "--project", "personal",
+		"--if-match", "sha256:deadbeef", "--json")
+	require.Error(t, stale.Err)
+	require.Equal(t, 5, ExitCodeForError(stale.Err))
+	_, err = os.Stat(notePath)
+	require.NoError(t, err, "the note must remain on disk after a stale rejection")
+
+	deleted := executeCommand("notes", "delete", "auth-migration", "--project", "personal",
+		"--if-match", showGot.Note.ContentHash, "--json")
+	require.NoError(t, deleted.Err, "stderr: %s", deleted.Stderr)
+	_, err = os.Stat(notePath)
+	require.True(t, os.IsNotExist(err))
+}
+
 func TestNotesDeleteCommandMovesNoteToTrash(t *testing.T) {
 	projectRoot := testutil.CleanEnvForTest(t)
 

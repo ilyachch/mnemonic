@@ -98,6 +98,66 @@ func TestServiceRebuildsIndexForCreateEditDelete(t *testing.T) {
 	assertIndexNoteCount(t, svc.Index, 0)
 }
 
+func TestServiceDeleteEnforcesIfMatch(t *testing.T) {
+	testutil.CleanEnvForTest(t)
+
+	root := t.TempDir()
+	stateDir := t.TempDir()
+	svc := New(kb.KnowledgeBase{
+		ID:        "kb-1",
+		RootDir:   root,
+		StateDir:  stateDir,
+		IndexPath: filepath.Join(stateDir, "index.sqlite"),
+	}, nil)
+
+	created, err := svc.Create(CreateInput{
+		Title: "Guarded note",
+		Body:  []byte("## Summary\n"),
+		Now: func() time.Time {
+			return time.Date(2026, time.June, 2, 12, 34, 56, 0, time.UTC)
+		},
+		UUID: func() string {
+			return "550e8400-e29b-41d4-a716-446655440061"
+		},
+	})
+	require.NoError(t, err)
+
+	// An edit lands after the caller read the hash: the confirmed hash is stale.
+	edited, err := svc.Edit(EditInput{
+		Selector: created.Slug,
+		Append:   []byte("Changed after read"),
+		Now: func() time.Time {
+			return time.Date(2026, time.June, 2, 12, 35, 56, 0, time.UTC)
+		},
+	})
+	require.NoError(t, err)
+	require.NotEqual(t, created.ContentHash, edited.ContentHash)
+
+	notePath := filepath.Join(root, created.Path)
+
+	_, err = svc.Delete(DeleteInput{
+		Selector: created.Slug,
+		IfMatch:  created.ContentHash,
+		Now: func() time.Time {
+			return time.Date(2026, time.June, 2, 15, 0, 0, 0, time.UTC)
+		},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "hash mismatch")
+	_, statErr := os.Stat(notePath)
+	require.NoError(t, statErr, "a stale confirmation must not delete the note")
+
+	deleted, err := svc.Delete(DeleteInput{
+		Selector: created.Slug,
+		IfMatch:  edited.ContentHash,
+		Now: func() time.Time {
+			return time.Date(2026, time.June, 2, 15, 5, 0, 0, time.UTC)
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "trash", deleted.Mode)
+}
+
 func TestServiceReturnsPartialSuccessWhenIndexRebuildFails(t *testing.T) {
 	testutil.CleanEnvForTest(t)
 

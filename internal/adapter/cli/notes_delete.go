@@ -23,6 +23,10 @@ func newNotesDeleteCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
+		ifMatch, err := cmd.Flags().GetString("if-match")
+		if err != nil {
+			return err
+		}
 
 		runtime, err := runtimeAppForSelectedProject(cmd)
 		if err != nil {
@@ -34,6 +38,7 @@ func newNotesDeleteCommand() *cobra.Command {
 			DryRun:   dryRun,
 			Hard:     hard,
 			Yes:      yes,
+			IfMatch:  ifMatch,
 		})
 		if err != nil {
 			return err
@@ -48,5 +53,6 @@ func newNotesDeleteCommand() *cobra.Command {
 	cmd.Flags().Bool("dry-run", false, "show what would be deleted without making changes")
 	cmd.Flags().Bool("hard", false, "delete the note file instead of moving it to trash")
 	cmd.Flags().Bool("yes", false, "confirm deletion without prompting")
+	cmd.Flags().String("if-match", "", "only delete if the current content hash matches")
 	return cmd
 }
